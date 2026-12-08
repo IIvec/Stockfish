@@ -46,7 +46,8 @@ constexpr IndexType L1 = 1024;
 constexpr int       L2 = 32;
 constexpr int       L3 = 32;
 
-constexpr IndexType LayerStacks = 32;
+constexpr IndexType RawLayerStacks = 192;
+constexpr IndexType LayerStacks    = RawLayerStacks;
 
 struct NetworkArchitecture {
     static constexpr IndexType TransformedFeatureDimensions = L1;
@@ -130,9 +131,9 @@ struct NetworkArchitecture {
         fwdOut += skip_0;
 
         // fwdOut is such that 1.0 is equal to HiddenOneVal*(1<<WeightScaleBits)*2 in
-        // quantized form, but we want 1.0 to be equal to 600*OutputScale
+        // quantized form, but we want 1.0 to be equal to 600
         // to make overflow impossible we cast to int64_t
-        constexpr i64 multiplier = 600 * OutputScale;
+        constexpr i64 multiplier = 600;
         constexpr i64 denominator =
           static_cast<i64>(HiddenOneVal) * static_cast<i64>(1U << WeightScaleBits) * 2;
 

@@ -61,12 +61,8 @@ overload(Ts...) -> overload<Ts...>;
 void UCIEngine::print_info_string(std::string_view str) {
     sync_cout_start();
     for (auto& line : split(str, "\n"))
-    {
         if (!is_whitespace(line))
-        {
             std::cout << "info string " << line << '\n';
-        }
-    }
     sync_cout_end();
 }
 
@@ -149,9 +145,7 @@ void UCIEngine::loop() {
         else if (token == "flip")
         {
             if (auto err = engine.flip())
-            {
                 terminate_on_critical_error(err->what());
-            }
         }
         else if (token == "bench")
             bench(is);
@@ -171,7 +165,7 @@ void UCIEngine::loop() {
             if (is >> filename)
                 file = path_from_utf8(filename);
 
-            engine.save_network(file);
+            apply_idle([&] { engine.save_network(file); });
         }
         else if (token == "--help" || token == "help" || token == "--license" || token == "license")
             sync_cout
@@ -367,9 +361,7 @@ void UCIEngine::benchmark(std::istream& args) {
         else if (token == "position")
             position(is);
         else if (token == "ucinewgame")
-        {
             engine.search_clear();  // search_clear may take a while
-        }
 
         if (cnt > NUM_WARMUP_POSITIONS)
             break;
@@ -437,9 +429,7 @@ void UCIEngine::benchmark(std::istream& args) {
         else if (token == "position")
             position(is);
         else if (token == "ucinewgame")
-        {
             engine.search_clear();  // search_clear may take a while
-        }
     }
 
     // Ensure positivity to avoid a 'divide by zero'
@@ -486,9 +476,14 @@ void UCIEngine::benchmark(std::istream& args) {
     init_search_update_listeners();
 }
 
-void UCIEngine::setoption(std::istringstream& is) {
+void UCIEngine::apply_idle(const std::function<void()>& mutate) {
+    engine.stop();
     engine.wait_for_search_finished();
-    engine.get_options().setoption(is);
+    mutate();
+}
+
+void UCIEngine::setoption(std::istringstream& is) {
+    apply_idle([&] { engine.get_options().setoption(is); });
 }
 
 u64 UCIEngine::perft(const Search::LimitsType& limits) {
@@ -520,15 +515,11 @@ void UCIEngine::position(std::istringstream& is) {
     std::vector<std::string> moves;
 
     while (is >> token)
-    {
         moves.push_back(token);
-    }
 
     auto err = engine.set_position(fen, moves);
     if (err.has_value())
-    {
         terminate_on_critical_error(err->what());
-    }
 }
 
 namespace {

@@ -96,14 +96,12 @@ void prefetch(const void*) {}
 
 constexpr int get_intel_hint(PrefetchRw rw, PrefetchLoc loc) {
     if (rw == PrefetchRw::WRITE)
-    {
     #ifdef _MM_HINT_ET0
         return _MM_HINT_ET0;
     #else
         // Fallback when write-prefetch hint is not available: use T0
         return _MM_HINT_T0;
     #endif
-    }
     switch (loc)
     {
     case PrefetchLoc::NONE :
@@ -197,6 +195,15 @@ void sync_cout_end();
 // True if and only if the binary is compiled on a little-endian machine
 static inline const u16  Le             = 1;
 static inline const bool IsLittleEndian = *reinterpret_cast<const char*>(&Le) == 1;
+
+
+// std::swap is not constexpr until C++20
+template<typename T>
+constexpr void swap_constexpr(T& a, T& b) {
+    T tmp = a;
+    a     = b;
+    b     = tmp;
+}
 
 
 template<typename T, usize MaxSize>
@@ -317,12 +324,10 @@ class MultiArray {
         static_assert(Detail::is_strictly_assignable_v<T, U>,
                       "Cannot assign fill value to entry type");
         for (auto& ele : data_)
-        {
             if constexpr (sizeof...(Sizes) == 0)
                 ele = v;
             else
                 ele.fill(v);
-        }
     }
 
     constexpr void swap(MultiArray<T, Size, Sizes...>& other) noexcept { data_.swap(other.data_); }
@@ -441,13 +446,6 @@ class PRNG {
     template<typename T>
     T rand() {
         return T(rand64());
-    }
-
-    // Special generator used to fast init magic numbers.
-    // Output values only have 1/8th of their bits set on average.
-    template<typename T>
-    T sparse_rand() {
-        return T(rand64() & rand64() & rand64());
     }
 };
 
@@ -573,6 +571,14 @@ void move_to_front(std::vector<T>& vec, Predicate pred) {
     #define RESTRICT __restrict
 #else
     #define RESTRICT
+#endif
+
+#ifdef __clang__
+    #define UNROLLED_FOR(...) _Pragma("clang loop unroll(full)") for (__VA_ARGS__)
+#elif defined(__GNUC__)
+    #define UNROLLED_FOR(...) _Pragma("GCC unroll 32") for (__VA_ARGS__)
+#else
+    #define UNROLLED_FOR(...) for (__VA_ARGS__)
 #endif
 
 void set_console_utf8();
