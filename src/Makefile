@@ -61,11 +61,11 @@ endif
 
 ### Executable name
 ifeq ($(target_windows),yes)
-	EXE = stockfish.exe
+	EXE = corchess.exe
 else ifneq (,$(findstring wasm,$(ARCH)))
-	EXE = stockfish.js
+	EXE = corchess.js
 else
-	EXE = stockfish
+	EXE = corchess
 endif
 
 ### Installation dir definitions
@@ -1193,9 +1193,9 @@ clean: objclean profileclean universalclean
 
 # clean binaries and objects
 objclean:
-	@rm -f stockfish stockfish.exe \
-	  $(foreach ext,cmd cmd.tmp,$(addsuffix .$(ext),.stockfish .stockfish.exe .stockfish.js)) \
-	  $(foreach ext,cmd cmd.tmp,$(addprefix $(TEMP_DIR)/.,$(addsuffix .$(ext),$(OBJS) stockfish stockfish.exe stockfish.js))) \
+	@rm -f corchess corchess.exe \
+	  $(foreach ext,cmd cmd.tmp,$(addsuffix .$(ext),.corchess .corchess.exe .corchess.js)) \
+	  $(foreach ext,cmd cmd.tmp,$(addprefix $(TEMP_DIR)/.,$(addsuffix .$(ext),$(OBJS) corchess corchess.exe corchess.js))) \
 	  $(foreach dir,. syzygy nnue nnue/features,$(addprefix $(dir)/,*.o .*.o.cmd .*.o.cmd.tmp))
 
 # clean auxiliary profiling files
@@ -1203,10 +1203,10 @@ profileclean:
 	@rm -rf profdir
 	@rm -f $(TEMP_DIR)/PGOBENCH.out $(TEMP_DIR)/stockfish.profdata $(call link_scratch,$(TEMP_DIR)/stockfish)
 	@rm -f bench.txt *.gcda *.gcno ./syzygy/*.gcda ./nnue/*.gcda ./nnue/features/*.gcda *.s PGOBENCH.out
-	@rm -f stockfish.profdata *.profraw
-	@rm -f stockfish.*args*
-	@rm -f stockfish.*lt*
-	@rm -f stockfish.res
+	@rm -f corchess.profdata *.profraw
+	@rm -f corchess.*args*
+	@rm -f corchess.*lt*
+	@rm -f corchess.res
 	@rm -f ./-lstdc++.res
 
 universalclean:
@@ -1432,9 +1432,9 @@ clang-profile-make:
 	all
 
 clang-profile-use:
-	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)stockfish.profdata" *.profraw
+	$(XCRUN) $(LLVM_PROFDATA) merge -output="$(scratch_prefix)corchess.profdata" *.profraw
 	$(MAKE) ARCH=$(ARCH) COMP=$(COMP) \
-	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)stockfish.profdata' \
+	EXTRACXXFLAGS='-fprofile-use=$(scratch_prefix)corchess.profdata' \
 	EXTRALDFLAGS='-fprofile-use ' \
 	all
 
