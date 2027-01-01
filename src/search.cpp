@@ -90,13 +90,19 @@ constexpr int SEARCHEDLIST_CAPACITY = 32;
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 
 // Reductions lookup table indexed by depth or move number.
-const std::array<int, MAX_MOVES> reductions = [] {
+const std::array<int, MAX_MOVES> dreductions = [] {
     std::array<int, MAX_MOVES> table{};
     for (usize i = 1; i < table.size(); ++i)
-        table[i] = int(2872 / 128.0 * std::log(i));
+        table[i] = int(8.8 * i * (1.0 - exp(-8.0 / i)));
     return table;
 }();
-
+const std::array<int, MAX_MOVES> mreductions = [] {
+    std::array<int, MAX_MOVES> table{};
+    for (usize i = 1; i < table.size(); ++i)
+        table[i] = int(22.0 * log(i + 0.25 * log(i)));
+    return table;
+}();
+  
 // (*Scalers):
 // The values with Scaler asterisks have proven non-linear scaling.
 // They are optimized to time controls of 180 + 1.8 and longer,
@@ -1116,16 +1122,15 @@ Value Search::Worker::search(
     }
 
     // Step 10. Null move search with verification search
-    if (cutNode
+    if (cutNode 
         && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 14 * depth - 46 * improving + 368
-        && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
+        && !excludedMove && selDepth + 5 > rootDepth && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2028)
     {
         assert((ss - 1)->currentMove != Move::null());
 
         // Null move dynamic reduction based on depth
         // Odd threads reduce one ply less
-        Depth R = 7 + depth / 3 + std::clamp((ss->staticEval - beta) / 261, 0, ss->ply / 2)
-                - int(threadIdx & 1);
+        Depth R = int(3.6 * log(depth)) + 3 + std::clamp((ss->staticEval - beta) / 261, 0, ss->ply / 2) - int(threadIdx & 1);
         R -= seekMate * R / 2;
         do_null_move(pos, ss);
 
@@ -1951,7 +1956,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 }
 
 int Search::Worker::reduction(bool i, Depth d, int mn) const {
-    const unsigned reductionScale = reductions[d] * reductions[mn];
+    const unsigned reductionScale = dreductions[d] * mreductions[mn];
     return reductionScale + !i * reductionScale * 193 / 512 + 961;
 }
 
