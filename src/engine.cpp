@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
 #include <iosfwd>
 #include <memory>
@@ -59,8 +60,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     binaryDirectory(path ? CommandLine::get_binary_directory(*path) : std::filesystem::path{}),
     numaContext(NumaConfig::from_system(DefaultNumaPolicy)),
     threads(),
-    networkFile{std::nullopt, ""},
-    network(numaContext, get_default_network()) {
+    networkFile{std::nullopt},
+    network(load_default_network()) {
 
     pos.set(StartFEN, false);
 
@@ -73,20 +74,26 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "NumaPolicy", Option("auto", [this](const Option& o) {
           if (!set_numa_config_from_option(o))
-              return "NumaPolicy: invalid value '" + std::string(o) + "', keeping previous config.";
+          {
+              sync_cout << "info string CRITICAL ERROR: NumaPolicy: invalid value '"
+                        << std::string(o) << "'" << sync_endl;
+              std::exit(EXIT_FAILURE);
+          }
           return numa_config_information_as_string() + "\n"
                + thread_allocation_information_as_string();
       }));
 
     options.add(  //
-      "Threads", Option(1, 1, MaxThreads, [this](const Option&) {
-          resize_threads();
+      "Threads", Option(1, 1, MaxThreads, [this](const Option& o) {
+          if (dirty || threads.num_threads() != usize(o))
+              resize_threads();
           return thread_allocation_information_as_string();
       }));
 
     options.add(  //
       "Hash", Option(16, 1, MaxHashMB, [this](const Option& o) {
-          set_tt_size(o);
+          if (dirty || tt.size() != usize(o))
+              set_tt_size(o);
           return std::nullopt;
       }));
 
@@ -136,9 +143,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
           return std::nullopt;
       }));
 
-    threads.clear();
-    threads.ensure_network_replicated();
     resize_threads();
+    dirty = false;
 }
 
 std::variant<u64, PositionSetError>
@@ -149,21 +155,34 @@ Engine::perft(const std::string& fen, Depth depth, bool isChess960) {
 }
 
 void Engine::go(Search::LimitsType& limits) {
+    finish_search();
+
+    dirty = true;
     assert(limits.perft == 0);
     verify_network();
+
+    // 'mate' alone does not end a search, and neither does the opponent's clock
+    searchIsBounded =
+      !limits.infinite
+      && (limits.depth || limits.nodes || limits.movetime || limits.time[pos.side_to_move()]);
 
     threads.start_thinking(options, pos, limits);
 }
 void Engine::stop() { threads.stop = true; }
 
 void Engine::search_clear() {
-    wait_for_search_finished();
-
-    tt.clear(threads);
-    threads.clear();
+    finish_search();
 
     // TODO: does not work with multiple instances
     Tablebases::init(options["SyzygyPath"]);  // Free mapped files
+
+    if (!dirty)
+        return;
+
+    tt.clear(threads);  // initializes TT
+    threads.clear();    // initializes histories
+
+    dirty = false;
 }
 
 void Engine::set_on_update_no_moves(std::function<void(const Engine::InfoShort&)>&& f) {
@@ -188,7 +207,14 @@ void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
     onVerifyNetwork = std::move(f);
 }
 
-void Engine::wait_for_search_finished() { threads.main_thread()->wait_for_search_finished(); }
+void Engine::wait_for_search_finished() const { threads.main_thread()->wait_for_search_finished(); }
+
+void Engine::finish_search() {
+    if (!searchIsBounded || threads.main_manager()->ponder)
+        stop();
+
+    wait_for_search_finished();
+}
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
@@ -240,6 +266,7 @@ void Engine::resize_threads() {
 
     // Reallocate the hash with the new threadpool size
     set_tt_size(options["Hash"]);
+    dirty = false;  // threads.set clears histories, set_tt_size clears tt
     threads.ensure_network_replicated();
 }
 
@@ -277,9 +304,44 @@ void Engine::verify_network() const {
     }
 }
 
-std::unique_ptr<Eval::NNUE::Network> Engine::get_default_network() {
+LazyNumaReplicatedSystemWide<NN::Network> Engine::load_default_network() {
+    // The embedded network is determined by the executable, which the shared memory
+    // is specific to. So the network is shared under its name and the engine version
+    // instead of under a hash of its content. That allows loading it straight into the
+    // shared memory, and not loading it at all if another process shares it already.
+    if (NN::Network::has_embedded())
+    {
+        usize id = hash_string(EvalFileDefaultName);
 
-    auto network_ = std::make_unique<NN::Network>();
+        // Another build at the same path may store the network differently, and its version can
+        // have the same name.
+        hash_combine(id, hash_string(engine_version_info()));
+        hash_combine(id, NN::Network::get_layout_hash());
+
+#if defined(ARCH)
+        // A universal binary holds several architectures, which store the network differently.
+        hash_combine(id, hash_string(stringify(ARCH)));
+#endif
+
+        LazyNumaReplicatedSystemWide<NN::Network> embedded(numaContext, id, [](NN::Network& net) {
+            NN::EvalFile file;
+            net.load_internal(file);
+            return file.current.has_value();
+        });
+
+        if (embedded.has_value())
+        {
+            networkFile.current = networkFile.defaultName;
+            return embedded;
+        }
+    }
+
+    return {numaContext, get_default_network()};
+}
+
+LargePagePtr<Eval::NNUE::Network> Engine::get_default_network() {
+
+    auto network_ = make_unique_large_page<NN::Network>();
 
     network_->load(binaryDirectory, std::filesystem::path{}, networkFile);
 
@@ -294,8 +356,7 @@ void Engine::load_network(const std::filesystem::path& file) {
 }
 
 void Engine::save_network(const std::optional<std::filesystem::path>& file) {
-    network.modify_and_replicate(
-      [&file, this](NN::Network& network_) { network_.save(networkFile, file); });
+    NN::Network::export_embedded(file);
 }
 
 // utility functions

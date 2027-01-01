@@ -19,6 +19,8 @@
 #define NNUE_FEATURES_FULL_THREATS_INCLUDED
 
 
+#include <vector>
+
 #include "../../misc.h"
 #include "../../types.h"
 #include "../nnue_common.h"
@@ -42,6 +44,20 @@ class FullThreats {
     // Number of feature dimensions
     static constexpr IndexType Dimensions = 59808;
 
+    // In memory the rows of weights are numbered by what is on the board and not by feature. Every
+    // threat has a block of four rows: for the perspective whose piece attacks and for the other
+    // one, and the same two for the mirror image. So the number of a row for Black is the one for
+    // White ^ 1, or ^ 3 if the kings stand on different halves of the board, and has not to be
+    // worked out again. And the accumulator that is updated second mostly finds its rows right
+    // behind those of the first one, where the hardware prefetchers have been already. Numbers
+    // are those for White:
+    //     4 * threat + 2 * ((attacker on the files e to h) ^ (threat is odd)) + (attacker is black)
+    // A block fills one way of a first level cache of 32 KB. With the odd threats the other way
+    // round, the rows of all the threats of a piece do not compete for the same quarter of it.
+    // Two pieces of the same type threaten each other: both threats have rows, and they are the
+    // same. Returns the features of all rows, Dimensions numbers.
+    static std::vector<u16> features_of_rows();
+
     // clang-format off
     static constexpr int map[PIECE_TYPE_NB-2][PIECE_TYPE_NB-2] = {
       {-1,  0, -1,  1, -1, -1},
@@ -55,33 +71,22 @@ class FullThreats {
 
     // Maximum number of simultaneously active features.
     static constexpr IndexType MaxActiveDimensions = 256;
-    using IndexList                                = ValueList<u16, MaxActiveDimensions>;
     using DiffType                                 = DirtyThreats;
 
-    static IndexType
-    make_index(Color perspective, Piece attkr, Square from, Square to, Piece attkd, Square ksq);
+    // List the rows of all active features, as rows to add
+    static void list_active_rows(Color                   perspective,
+                                 const Position&         pos,
+                                 const ThreatWeightType* weights,
+                                 RowLists&               lists);
 
-    // Get a list of indices for active features
-    static void append_active_indices(Color perspective, const Position& pos, IndexList& active);
-
-    // Get a list of indices for recently changed features
-    static void append_changed_indices(Color                   perspective,
-                                       Square                  ksq,
-                                       const DiffType&         diff,
-                                       IndexList&              removed,
-                                       IndexList&              added,
-                                       const ThreatWeightType* prefetchBase   = nullptr,
-                                       IndexType               prefetchStride = 0);
-
-    static void append_changed_indices_both(Square                  white_ksq,
-                                            Square                  black_ksq,
-                                            const DiffType&         diff,
-                                            IndexList&              white_removed,
-                                            IndexList&              white_added,
-                                            IndexList&              black_removed,
-                                            IndexList&              black_added,
-                                            const ThreatWeightType* prefetchBase   = nullptr,
-                                            IndexType               prefetchStride = 0);
+    // List the rows of recently changed features. The other way round if the last move is taken
+    // back.
+    static void list_changed_rows(Color                   perspective,
+                                  Square                  ksq,
+                                  const DiffType&         diff,
+                                  const ThreatWeightType* weights,
+                                  RowLists&               lists,
+                                  bool                    takeBack);
 };
 
 }  // namespace Stockfish::Eval::NNUE::Features

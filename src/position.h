@@ -21,6 +21,7 @@
 
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <iosfwd>
 #include <new>
 #include <optional>
@@ -40,7 +41,7 @@ struct SharedHistories;
 // its previous state when we retract a move. Whenever a move is made on the
 // board (by calling Position::do_move), a StateInfo object must be passed.
 
-struct StateInfo {
+struct alignas(64) StateInfo {
 
     // Copied when making a move
     Key    materialKey;
@@ -53,17 +54,21 @@ struct StateInfo {
     u16    repWindow;
     Square epSquare;
 
-    // Not copied when making a move (will be recomputed anyhow)
-    Key                key;
-    Bitboard           checkersBB;
-    Bitboard           blockersForKing[COLOR_NB];
-    Bitboard           pinners[COLOR_NB];
-    Bitboard           checkSquares[PIECE_TYPE_NB];
-    Bitboard           threats[PIECE_TYPE_NB];
-    Piece              capturedPiece;
-    int                repetition;
-    std::array<u8, 32> piecePlacement;
+    // Recomputed by every move, but they fill the first cache line
+    Piece capturedPiece;
+    int   repetition;
+
+    // Not copied when making a move (will be recomputed anyhow). A null move keeps the key.
+    Key      key;
+    Bitboard checkersBB;
+    Move     move;  // The move that led here, not set by a null move
+    Bitboard blockersForKing[COLOR_NB];
+    Bitboard pinners[COLOR_NB];
+    alignas(64) Bitboard checkSquares[PIECE_TYPE_NB];
+    Bitboard threats[PIECE_TYPE_NB];
 };
+
+static_assert(sizeof(StateInfo) == 256 && offsetof(StateInfo, key) == 64);
 
 // This error should be used whenever a position is suspected to be unsupported
 // by the engine. In particular positions that may cause hard errors like segmentation fault.
@@ -113,6 +118,7 @@ class Position {
     Bitboard checkers() const;
     Bitboard blockers_for_king(Color c) const;
     Bitboard check_squares(PieceType pt) const;
+    void     ensure_check_info() const;
     Bitboard pinners(Color c) const;
 
     // Attacks to/from a given square
@@ -144,6 +150,7 @@ class Position {
     // Accessing hash keys
     Key key() const;
     Key prefetch_key(Move m) const;
+    Key key_after(Move m);
     Key material_key() const;
     Key pawn_key() const;
     Key minor_piece_key() const;
@@ -179,16 +186,18 @@ class Position {
     void set_castling_right(Color c, Square rfrom);
     Key  compute_material_key() const;
     void set_state() const;
-    void set_extra_bitboards() const;
+    void clear_extra_bitboards() const;
+    void compute_check_info() const;
     void compute_threats() const;
+    bool gives_special_check(Move m) const;
+    bool same_placement(int plies, Square s1 = SQ_A1, Square s2 = SQ_A1) const;
 
     // Other helpers
-    template<bool ComputeRay = true>
+    template<bool PutPiece, bool ComputeRay = true, class NoRaysContaining = std::nullptr_t>
     void update_piece_threats(Piece               pc,
-                              bool                putPiece,
                               Square              s,
                               DirtyThreats* const dts,
-                              Bitboard            noRaysContaining = -1ULL) const;
+                              NoRaysContaining    noRaysContaining = nullptr) const;
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
     template<bool Do>
     void do_castling(Color               us,
@@ -304,11 +313,34 @@ inline Bitboard Position::threats_by(PieceType pt) const {
 
 inline Bitboard Position::checkers() const { return st->checkersBB; }
 
-inline Bitboard Position::blockers_for_king(Color c) const { return st->blockersForKing[c]; }
+// Blockers, pinners and check squares are computed on demand like the threats, since most nodes
+// return before they look at a move. generate() and legal() see to it, so they are there for every
+// move that has been generated or tested. A knight on the king's square always attacks something:
+// an empty set of squares means that they have not been computed yet.
+inline void Position::ensure_check_info() const {
+    if (!st->checkSquares[KNIGHT])
+        compute_check_info();
+}
 
-inline Bitboard Position::pinners(Color c) const { return st->pinners[c]; }
+inline void Position::clear_extra_bitboards() const {
+    st->checkSquares[KNIGHT] = 0;
+    st->threats[ALL_PIECES]  = 0;
+}
 
-inline Bitboard Position::check_squares(PieceType pt) const { return st->checkSquares[pt]; }
+inline Bitboard Position::blockers_for_king(Color c) const {
+    assert(st->checkSquares[KNIGHT]);
+    return st->blockersForKing[c];
+}
+
+inline Bitboard Position::pinners(Color c) const {
+    assert(st->checkSquares[KNIGHT]);
+    return st->pinners[c];
+}
+
+inline Bitboard Position::check_squares(PieceType pt) const {
+    assert(st->checkSquares[KNIGHT]);
+    return st->checkSquares[pt];
+}
 
 inline Key Position::key() const { return adjust_key50(st->key); }
 
@@ -374,6 +406,17 @@ inline bool Position::capture_stage(Move m) const {
 
 inline Piece Position::captured_piece() const { return st->capturedPiece; }
 
+// Tests whether a legal move gives a check
+inline bool Position::gives_check(Move m) const {
+    assert(m.is_ok());
+    assert(color_of(moved_piece(m)) == sideToMove);
+
+    if (m.type_of() == NORMAL && !(blockers_for_king(~sideToMove) & m.from_sq()))
+        return check_squares(type_of(moved_piece(m))) & m.to_sq();
+
+    return gives_special_check(m);
+}
+
 inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
     board[s] = pc;
     byTypeBB[ALL_PIECES] |= byTypeBB[type_of(pc)] |= s;
@@ -382,14 +425,14 @@ inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
     pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
 
     if (dts)
-        update_piece_threats(pc, true, s, dts);
+        update_piece_threats<true>(pc, s, dts);
 }
 
 inline void Position::remove_piece(Square s, DirtyThreats* const dts) {
     Piece pc = board[s];
 
     if (dts)
-        update_piece_threats(pc, false, s, dts);
+        update_piece_threats<false>(pc, s, dts);
 
     byTypeBB[ALL_PIECES] ^= s;
     byTypeBB[type_of(pc)] ^= s;
@@ -399,12 +442,32 @@ inline void Position::remove_piece(Square s, DirtyThreats* const dts) {
     pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
 }
 
+#ifdef USE_AVX512ICL
+void update_piece_threats_on_move(
+  std::array<Piece, SQUARE_NB>& board, Piece pc, Square from, Square to, DirtyThreats* const dts);
+#endif
+
 inline void Position::move_piece(Square from, Square to, DirtyThreats* const dts) {
+#ifdef USE_AVX512ICL
+    if (dts)
+    {
+        Piece    pc     = board[from];
+        Bitboard fromTo = from | to;
+
+        byTypeBB[ALL_PIECES] ^= fromTo;
+        byTypeBB[type_of(pc)] ^= fromTo;
+        byColorBB[color_of(pc)] ^= fromTo;
+
+        update_piece_threats_on_move(board, pc, from, to, dts);
+        return;
+    }
+#endif
+
     Piece    pc     = board[from];
     Bitboard fromTo = from | to;
 
     if (dts)
-        update_piece_threats(pc, false, from, dts, fromTo);
+        update_piece_threats<false>(pc, from, dts, to);
 
     byTypeBB[ALL_PIECES] ^= fromTo;
     byTypeBB[type_of(pc)] ^= fromTo;
@@ -413,21 +476,46 @@ inline void Position::move_piece(Square from, Square to, DirtyThreats* const dts
     board[to]   = pc;
 
     if (dts)
-        update_piece_threats(pc, true, to, dts, fromTo);
+        update_piece_threats<true>(pc, to, dts, from);
 }
 
+#ifdef USE_AVX512ICL
+void update_piece_threats_on_mutate(
+  std::array<Piece, SQUARE_NB>& board, Piece oldPc, Piece pc, Square s, DirtyThreats* const dts);
+#endif
+
 inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
+#ifdef USE_AVX512ICL
+    if (dts)
+    {
+        Piece old = board[s];
+
+        byTypeBB[type_of(old)] ^= s;
+        byColorBB[color_of(old)] ^= s;
+        byTypeBB[type_of(pc)] ^= s;
+        byColorBB[color_of(pc)] ^= s;
+
+        pieceCount[old]--;
+        pieceCount[make_piece(color_of(old), ALL_PIECES)]--;
+        pieceCount[pc]++;
+        pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
+
+        update_piece_threats_on_mutate(board, old, pc, s, dts);
+        return;
+    }
+#endif
+
     Piece old = board[s];
 
     remove_piece(s);
 
     if (dts)
-        update_piece_threats<false>(old, false, s, dts);
+        update_piece_threats<false, false>(old, s, dts);
 
     put_piece(pc, s);
 
     if (dts)
-        update_piece_threats<false>(pc, true, s, dts);
+        update_piece_threats<true, false>(pc, s, dts);
 }
 
 inline void Position::do_move(Move m) {

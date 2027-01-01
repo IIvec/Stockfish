@@ -125,37 +125,6 @@ inline IntType read_little_endian(std::istream& stream) {
 }
 
 
-// Utility to write an integer (signed or unsigned, any size)
-// to a stream in little-endian order. We swap the byte order before the write if
-// necessary to always write in little-endian order, independently of the byte
-// ordering of the compiling machine.
-template<typename IntType>
-inline void write_little_endian(std::ostream& stream, IntType value) {
-
-    if (IsLittleEndian)
-        stream.write(reinterpret_cast<const char*>(&value), sizeof(IntType));
-    else
-    {
-        u8                            u[sizeof(IntType)];
-        std::make_unsigned_t<IntType> v = value;
-
-        usize i = 0;
-        // if constexpr to silence the warning about shift by 8
-        if constexpr (sizeof(IntType) > 1)
-        {
-            for (; i + 1 < sizeof(IntType); ++i)
-            {
-                u[i] = u8(v);
-                v >>= 8;
-            }
-        }
-        u[i] = u8(v);
-
-        stream.write(reinterpret_cast<char*>(u), sizeof(IntType));
-    }
-}
-
-
 // Read integers in bulk from a little-endian stream.
 // This reads N integers from stream s and puts them in array out.
 template<typename IntType>
@@ -168,17 +137,64 @@ inline void read_little_endian(std::istream& stream, IntType* out, usize count) 
 }
 
 
-// Write integers in bulk to a little-endian stream.
-// This takes N integers from array values and writes them on stream s.
-template<typename IntType>
-inline void write_little_endian(std::ostream& stream, const IntType* values, usize count) {
-    if (IsLittleEndian)
-        stream.write(reinterpret_cast<const char*>(values), sizeof(IntType) * count);
-    else
-        for (usize i = 0; i < count; ++i)
-            write_little_endian<IntType>(stream, values[i]);
-}
+// The rows of weights that an update of an accumulator subtracts and adds. Both lists begin in the
+// middle and grow outwards, so that in the end they lie side by side, whatever their sizes are.
+struct RowLists {
+    // Of each kind: 32 pieces, and 256 threats and pawn pairs. With the material that
+    // Position::set() allows, a refresh has at most 232 of the latter:
+    // 80 + 8 * (16 - P) + 2 * P + P * (P - 1) / 2, for P <= 16 pawns.
+    // An update has at most 96 threats and 120 pairs.
+    static constexpr int   MaxRows = 32 + 256;
+    static constexpr usize RowSize = 1024;
 
+    const i8** removed = rows + MaxRows;  // the row listed last
+    const i8** added   = rows + MaxRows;  // behind the row listed last
+    const i8*  rows[2 * MaxRows + 1];
+
+    // Points into itself, so there are no copies
+    RowLists()                = default;
+    RowLists(const RowLists&) = delete;
+
+    // Lists a row to add or to subtract, if it is a valid one. There are no branches, as they
+    // would be hard to predict: the row is written to both ends, and one of them moves on or none.
+    void push(const i8* row, bool add, bool valid = true) {
+        removed[-1] = row;
+        *added      = row;
+        removed -= valid & !add;
+        added += valid & add;
+    }
+
+    // The index can be out of range, so don't form a pointer into the array
+    static const i8* row(const i8* weights, usize index) {
+        return reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(weights)
+                                           + index * RowSize);
+    }
+
+    // The same, and starts loading the row. The rows are spread over tables that don't fit in the
+    // caches, so the hardware prefetcher can't predict where a row starts, but it follows once
+    // the first lines are requested. An update walks all of its rows side by side, so these lines
+    // are what it waits for. With AVX2 two of them are faster than four.
+    static const i8* fetched_row(const i8* weights, usize index) {
+#if defined(USE_AVX2)
+        constexpr usize FetchedLines = 2;
+#else
+        constexpr usize FetchedLines = 4;
+#endif
+        const i8* r = row(weights, index);
+        for (usize line = 0; line < FetchedLines; ++line)
+            prefetch(r + line * CacheLineSize);
+        return r;
+    }
+
+    // Changes the rows of threats and pawn pairs over to those of the other perspective: another
+    // one of the same block of four, see FullThreats
+    void turn(bool sameHalf) {
+        const std::uintptr_t change = (sameHalf ? 1 : 3) * RowSize;
+
+        for (const i8** r = removed; r < added; ++r)
+            *r = reinterpret_cast<const i8*>(reinterpret_cast<std::uintptr_t>(*r) ^ change);
+    }
+};
 
 }  // namespace Stockfish::Eval::NNUE
 

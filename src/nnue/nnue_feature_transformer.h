@@ -26,6 +26,8 @@
 #include <cstring>
 #include <iosfwd>
 #include <iterator>
+#include <numeric>
+#include <vector>
 
 #include "../position.h"
 #include "../types.h"
@@ -36,19 +38,11 @@
 
 namespace Stockfish::Eval::NNUE {
 
-// Returns the inverse of a permutation
-template<usize Len>
-constexpr std::array<usize, Len> invert_permutation(const std::array<usize, Len>& order) {
-    std::array<usize, Len> inverse{};
-    for (usize i = 0; i < order.size(); i++)
-        inverse[order[i]] = i;
-    return inverse;
-}
-
 // Divide a byte region of size TotalSize to chunks of size
 // BlockSize, and permute the blocks by a given order
-template<usize BlockSize, typename T, usize N, usize OrderSize>
-void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) {
+template<usize BlockSize, const auto& Order, typename T, usize N>
+void permute(std::array<T, N>& data) {
+    constexpr usize OrderSize = Order.size();
     constexpr usize TotalSize = N * sizeof(T);
 
     static_assert(TotalSize % (BlockSize * OrderSize) == 0,
@@ -67,7 +61,7 @@ void permute(std::array<T, N>& data, const std::array<usize, OrderSize>& order) 
         for (usize j = 0; j < OrderSize; j++)
         {
             auto* const buffer_chunk = &buffer[j * BlockSize];
-            auto* const value_chunk  = &values[order[j] * BlockSize];
+            auto* const value_chunk  = &values[Order[j] * BlockSize];
 
             std::copy(value_chunk, value_chunk + BlockSize, buffer_chunk);
         }
@@ -92,13 +86,11 @@ class FeatureTransformer {
     static constexpr IndexType ThreatAndPpDimensions = ThreatInputDimensions + PairInputDimensions;
     static constexpr IndexType InputDimensions       = PsqDimensions + ThreatAndPpDimensions;
     static constexpr IndexType OutputDimensions      = HalfDimensions;
-    static constexpr IndexType ThreatWeightSize      = ThreatInputDimensions * HalfDimensions;
-    static constexpr IndexType PairWeightSize        = PairInputDimensions * HalfDimensions;
-    static constexpr IndexType ThreatAndPpWeightSize = ThreatAndPpDimensions * HalfDimensions;
+    static constexpr IndexType ThreatAndPpRows = ThreatInputDimensions + PairFeatureSet::RowCount;
 
     using BiasesArray            = std::array<BiasType, HalfDimensions>;
     using WeightArray            = std::array<WeightType, HalfDimensions * PsqDimensions>;
-    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpWeightSize>;
+    using ThreatAndPpWeightArray = std::array<ThreatWeightType, ThreatAndPpRows * HalfDimensions>;
 
     // Size of forward propagation buffer
     static constexpr usize BufferSize = OutputDimensions * sizeof(OutputType);
@@ -124,28 +116,6 @@ class FeatureTransformer {
 #endif
     }();
 
-    static constexpr auto InversePackusEpi16Order = invert_permutation(PackusEpi16Order);
-
-#if defined(USE_PAIRED_WIDENING_ADD)
-    // The int8 weight rows are consumed one full vector register (sizeof(vec_t)
-    // bytes) at a time: unpack{lo,hi}_epi8 interleave the bytes of two rows and
-    // maddubs against a vector of ones sums each pair into an int16 lane. Both
-    // unpacks work within 128-bit lanes, so the int16 results of a chunk come out
-    // with its 8-byte blocks in the order {0, 2, 4, 6, ...} (lo) and {1, 3, 5, 7,
-    // ...} (hi). Storing the 8-byte blocks of every chunk in this order at load
-    // time makes the two output registers hold consecutive accumulator lanes, so
-    // the accumulator layout is unchanged.
-    static constexpr auto WideningPairOrder = []() {
-        constexpr usize              NumBlocks = sizeof(SIMD::vec_t) / 8;
-        std::array<usize, NumBlocks> order{};
-        for (usize i = 0; i < NumBlocks; ++i)
-            order[i] = i % 2 == 0 ? i / 2 : NumBlocks / 2 + i / 2;
-        return order;
-    }();
-
-    static constexpr auto InverseWideningPairOrder = invert_permutation(WideningPairOrder);
-#endif
-
     static constexpr u32 combine_hash(std::initializer_list<u32> hashes) {
         u32 hash = 0;
         for (const auto component_hash : hashes)
@@ -163,67 +133,82 @@ class FeatureTransformer {
              ^ (OutputDimensions * 2);
     }
 
-    void permute_weights() {
-        permute<16>(biases, PackusEpi16Order);
-        permute<8>(weights, PackusEpi16Order);
+    template<usize N>
+    static void arrange_biases(std::array<BiasType, N>& values) {
+        permute<16, PackusEpi16Order>(values);
+    }
 
-        permute<8>(threatAndPpWeights, PackusEpi16Order);
-
-#if defined(USE_PAIRED_WIDENING_ADD)
-        // With 128-bit vectors the order is the identity
-        if constexpr (sizeof(SIMD::vec_t) > 16)
-        {
-            permute<8>(weights, WideningPairOrder);
-            permute<8>(threatAndPpWeights, WideningPairOrder);
-        }
+    // With USE_PAIRED_WIDENING_ADD the unpack step is the inverse of the packus
+    // step, so we don't need to permute the weights at all. But maddubs wants
+    // unsigned weights: store them with an offset of 128.
+    template<typename T, usize N>
+    static void arrange_weights(std::array<T, N>& values) {
+#if !defined(USE_PAIRED_WIDENING_ADD)
+        permute<8, PackusEpi16Order>(values);
+#else
+        for (auto& value : values)
+            value ^= -128;
 #endif
     }
 
-    void unpermute_weights() {
-#if defined(USE_PAIRED_WIDENING_ADD)
-        if constexpr (sizeof(SIMD::vec_t) > 16)
-        {
-            permute<8>(weights, InverseWideningPairOrder);
-            permute<8>(threatAndPpWeights, InverseWideningPairOrder);
-        }
-#endif
+    // Reads the weights of one kind of features and puts every row where it belongs
+    template<typename FeatureSet>
+    static void read_rows(std::istream& stream, ThreatWeightType* rows) {
+        const auto  features = FeatureSet::features_of_rows();
+        const usize count    = features.size();
 
-        permute<16>(biases, InversePackusEpi16Order);
-        permute<8>(weights, InversePackusEpi16Order);
-        permute<8>(threatAndPpWeights, InversePackusEpi16Order);
+        std::vector<usize> rowOf(FeatureSet::Dimensions, count);
+        for (usize row = count; row-- > 0;)
+            rowOf[features[row]] = row;
+
+        // Some features have several rows, others none
+        std::array<ThreatWeightType, HalfDimensions> unused;
+        for (const usize row : rowOf)
+            read_little_endian(stream, row < count ? &rows[row * HalfDimensions] : unused.data(),
+                               HalfDimensions);
+
+        for (usize row = 0; row < count; ++row)
+            if (rowOf[features[row]] != row)
+                std::copy_n(&rows[rowOf[features[row]] * HalfDimensions], HalfDimensions,
+                            &rows[row * HalfDimensions]);
     }
-
-    ThreatWeightType* threatWeightData() { return threatAndPpWeights.data(); }
-    ThreatWeightType* pawnPairWeightData() { return threatWeightData() + ThreatWeightSize; }
 
     // Read network parameters
     bool read_parameters(std::istream& stream) {
         read_little_endian(stream, biases.data(), HalfDimensions);
 
-        read_little_endian(stream, threatWeightData(), ThreatWeightSize);
-        read_little_endian(stream, pawnPairWeightData(), PairWeightSize);
+        read_rows<ThreatFeatureSet>(stream, threatAndPpWeights.data());
+        read_rows<PairFeatureSet>(stream, threatAndPpWeights.data()
+                                            + usize(ThreatInputDimensions) * HalfDimensions);
 
         read_little_endian(stream, weights.data(), weights.size());
 
-        permute_weights();
+        arrange_biases(biases);
+        arrange_weights(weights);
+        arrange_weights(threatAndPpWeights);
 
         return !stream.fail();
     }
 
-    // Write network parameters
-    bool write_parameters(std::ostream& stream) const {
-        std::unique_ptr<FeatureTransformer> copy = std::make_unique<FeatureTransformer>(*this);
+    // Tells how the parameters lie in memory: what becomes of a few known values when they are
+    // loaded, and the order of the rows
+    static usize get_layout_hash() {
+        std::array<BiasType, 64>    someBiases{};
+        std::array<WeightType, 128> someWeights{};
+        std::iota(someBiases.begin(), someBiases.end(), BiasType(0));
+        std::iota(someWeights.begin(), someWeights.end(), WeightType(0));
+        arrange_biases(someBiases);
+        arrange_weights(someWeights);
 
-        copy->unpermute_weights();
+        usize h = get_raw_data_hash(someBiases);
+        hash_combine(h, get_raw_data_hash(someWeights));
 
-        write_little_endian(stream, copy->biases.data(), HalfDimensions);
+        for (const auto& features :
+             {ThreatFeatureSet::features_of_rows(), PairFeatureSet::features_of_rows()})
+            hash_combine(h, hash_bytes(reinterpret_cast<const char*>(features.data()),
+                                       features.size() * sizeof(features[0])));
 
-        write_little_endian(stream, copy->threatWeightData(), ThreatWeightSize);
-        write_little_endian(stream, copy->pawnPairWeightData(), PairWeightSize);
-
-        write_little_endian(stream, copy->weights.data(), copy->weights.size());
-
-        return !stream.fail();
+        return h;
     }
 
     usize get_content_hash() const {
@@ -434,11 +419,13 @@ class FeatureTransformer {
     alignas(CacheLineSize) BiasesArray biases;
     alignas(CacheLineSize) WeightArray weights;
 
-    // Threats and pawn-pair features are concatenated into one array to allow for a single index to address either.
-    // The first pawn-pair feature is at index ThreatFeatureSet::Dimensions.
+    // Rows of threats and pawn pairs are concatenated into one array to allow for a single index
+    // to address either. The first row of a pawn pair is at index ThreatFeatureSet::Dimensions.
+    // Blocks of four rows are aligned for RowLists::turn().
     static_assert(PairFeatureSet::IndexBase == ThreatFeatureSet::Dimensions);
+    static_assert(ThreatFeatureSet::Dimensions % 4 == 0);
 
-    alignas(CacheLineSize) ThreatAndPpWeightArray threatAndPpWeights;
+    alignas(4 * HalfDimensions) ThreatAndPpWeightArray threatAndPpWeights;
 };
 
 }  // namespace Stockfish::Eval::NNUE

@@ -29,7 +29,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-#include <cstring>
 
 #include "history.h"
 #include "misc.h"
@@ -65,47 +64,20 @@ struct RootPVMoves: public std::vector<Move> {
     RootPVMoves() { reserve(MAX_PLY); }
 };
 
-struct PVMoves {
-    Move  moves[MAX_PLY + 1];
-    usize length = 0;
-
-    Move*       begin() { return moves; }
-    const Move* begin() const { return moves; }
-    Move*       end() { return moves + length; }
-    const Move* end() const { return moves + length; }
-
-    Move&       operator[](usize index) { return moves[index]; }
-    const Move& operator[](usize index) const { return moves[index]; }
-
-    bool  empty() const { return length == 0; }
-    usize size() const { return length; }
-
-    void clear() { length = 0; }
-
-    void push_back(Move move) {
-        assert(length < MAX_PLY + 1);
-        moves[length++] = move;
-    }
-
-    void resize(usize newSize) {
-        assert(newSize <= length);
-        length = newSize;
-    }
-
+struct PVMoves: public ValueList<Move, MAX_PLY + 1> {
     void update(Move move, const PVMoves* childPv) {
-        assert(childPv == nullptr || childPv->size() <= MAX_PLY);
-        length = childPv ? childPv->length : 0;
+        clear();
+        push_back(move);
 
         if (childPv)
-            std::memcpy(moves + 1, childPv->moves, length * sizeof(Move));
-
-        moves[0] = move;
-        ++length;
+            append(childPv->begin(), childPv->end());
     }
 
     PVMoves& operator=(const RootPVMoves& rhs) {
-        length = std::min(rhs.size(), usize(MAX_PLY));
-        std::memcpy(moves, rhs.data(), length * sizeof(Move));
+        const usize newSize = std::min(rhs.size(), usize(MAX_PLY));
+
+        clear();
+        append(rhs.data(), rhs.data() + newSize);
         return *this;
     }
 };
@@ -114,23 +86,24 @@ struct PVMoves {
 // shallower and deeper in the tree during the search. Each search thread has
 // its own array of Stack objects, indexed by the current ply.
 struct Stack {
-    PVMoves*                    pv;
-    PieceToHistory*             continuationHistory;
-    CorrectionHistory<PieceTo>* continuationCorrectionHistory;
-    int                         ply;
-    Move                        currentMove;
-    Move                        excludedMove;
-    Value                       staticEval;
-    int                         statScore;
-    int                         moveCount;
-    bool                        inCheck;
-    bool                        ttPv;
-    bool                        ttHit;
-    bool                        followPV;
-    bool                        captureToAttacked;
-    int                         cutoffCnt;
-    int                         reduction;
-    int                         priorNMPFailHigh;
+    PVMoves*                  pv;
+    PieceToHistory*           continuationHistory;
+    PieceToCorrectionHistory* continuationCorrectionHistory;
+    CaptureHistoryEntry*      captureEntry;
+    int                       ply;
+    Move                      currentMove;
+    Move                      excludedMove;
+    Value                     staticEval;
+    int                       statScore;
+    int                       moveCount;
+    bool                      inCheck;
+    bool                      ttPv;
+    bool                      ttHit;
+    bool                      followPV;
+    int                       cutoffCnt;
+    int                       reduction;
+    int                       priorNMPFailHigh;
+    Value                     evalRecord;
 };
 
 
@@ -139,12 +112,16 @@ struct Stack {
 // fail low). Score is normally set at -VALUE_INFINITE for all non-pv moves.
 struct RootMove {
 
-    explicit RootMove(Move m) { pv.push_back(m); }
+    explicit RootMove(Move m) {
+        pv.push_back(m);
+        previousPV.push_back(m);
+    }
+    void
+    update_pv(Value value, Value alpha, Value beta, int selectiveDepth, const PVMoves& childPv);
+    void update_statistics(Value value, u64 nodesSearched);
     bool extract_ponder_from_tt(const TranspositionTable& tt, Position& pos);
     bool is_inexact() const { return inexactLower || inexactUpper; }
-    bool is_exact_loss() const {
-        return score != -VALUE_INFINITE && is_loss(score) && !is_inexact();
-    }
+    bool is_exact_loss() const { return is_loss(score) && !is_inexact(); }
     void unset_inexact() { inexactLower = inexactUpper = false; }
     bool operator==(const Move& m) const { return pv[0] == m; }
     // Sort in descending order
@@ -295,14 +272,15 @@ class SearchManager {
                    const TranspositionTable& tt,
                    Depth                     depth);
 
+    void clear();
+
     Stockfish::TimeManagement tm;
     double                    originalTimeAdjust;
     int                       callsCnt;
-    std::atomic_bool          ponder;
+    std::atomic_bool          ponder = false;
 
     std::array<Value, 4> iterValue;
     double               previousTimeReduction;
-    Value                bestPreviousScore;
     Value                bestPreviousAverageScore;
     bool                 stopOnPonderhit;
 
@@ -332,8 +310,8 @@ class Worker {
     ButterflyHistory mainHistory;
     LowPlyHistory    lowPlyHistory;
 
-    CapturePieceToHistory           captureHistory;
-    CorrectionHistory<Continuation> continuationCorrectionHistory;
+    CapturePieceToHistory         captureHistory;
+    ContinuationCorrectionHistory continuationCorrectionHistory;
 
     TTMoveHistory    ttMoveHistory;
     SharedHistories& sharedHistory;
@@ -341,6 +319,7 @@ class Worker {
 
    private:
     bool iterative_deepening();
+    void search_aspiration_window(Stack* ss, usize multiPV, int searchAgainCounter);
 
     void
     do_move(Position& pos, const Move move, const bool givesCheck, const bool capture, Stack& ss);

@@ -47,6 +47,7 @@
 #include "../search.h"
 #include "../types.h"
 #include "../ucioption.h"
+#include "../zobrist.h"
 
 #ifndef _WIN32
     #include <fcntl.h>
@@ -143,8 +144,7 @@ int LeadPawnsSize[6][4];        // [leadPawnsCnt][FILE_A..FILE_D]
 bool pawns_comp(Square i, Square j) { return MapPawns[i] < MapPawns[j]; }
 int  off_A1H8(Square sq) { return int(rank_of(sq)) - file_of(sq); }
 
-constexpr Value WDL_to_value[] = {-VALUE_MATE + MAX_PLY + 1, VALUE_DRAW - 2, VALUE_DRAW,
-                                  VALUE_DRAW + 2, VALUE_MATE - MAX_PLY - 1};
+constexpr Value WDL_to_value[] = {-VALUE_TB, VALUE_DRAW - 2, VALUE_DRAW, VALUE_DRAW + 2, VALUE_TB};
 
 template<typename T, int Half = sizeof(T) / 2, int End = sizeof(T) - 1>
 inline void swap_endian(T& x) {
@@ -503,6 +503,15 @@ class TBTables {
     static constexpr int Size     = 1 << 12;  // 4K table, indexed by key's 12 lsb
     static constexpr int Overflow = 1;  // Number of elements allowed to map to the last bucket
 
+    static constexpr auto MaxMaterialKeys = [] {
+        constexpr int Types = COLOR_NB * (KING - PAWN);
+        usize         comb  = 1;
+        for (int i = 1; i <= TBPIECES - 2; ++i)
+            comb = comb * (Types + TBPIECES - 2 - i + 1) / i;
+        return comb - 1;
+    }();
+    static_assert(MaxMaterialKeys < Size, "Syzygy index must have at least one empty bucket");
+
     Entry hashTable[Size + Overflow];
 
     std::deque<TBTable<WDL>> wdlTable;
@@ -510,8 +519,44 @@ class TBTables {
     usize                    foundDTZFiles = 0;
     usize                    foundWDLFiles = 0;
 
+    static constexpr u32 home_bucket(Key key) { return u32(key >> 1) & (Size - 1); }
+
+    static constexpr bool material_keys_fit() {
+        u32           buckets[Size]{};
+        constexpr Key Kings = Zobrist::material(W_KING, 0) ^ Zobrist::material(B_KING, 0);
+
+        auto count_keys = [&](auto&& self, Key key, int remaining, int type, int count) -> void {
+            if (remaining < TBPIECES - 2)
+                ++buckets[home_bucket(key)];
+            if (remaining == 0)
+                return;
+
+            constexpr int TypesPerColor = KING - PAWN;
+            for (int next = type; next < COLOR_NB * TypesPerColor; ++next)
+            {
+                Color c        = Color(next / TypesPerColor);
+                Piece piece    = make_piece(c, PieceType(PAWN + next % TypesPerColor));
+                int   previous = next == type ? count : 0;
+                self(self, key ^ Zobrist::material(piece, previous), remaining - 1, next,
+                     previous + 1);
+            }
+        };
+        count_keys(count_keys, Kings, TBPIECES - 2, 0, 0);
+
+        u32 carry = 0;
+        for (u32 count : buckets)
+        {
+            carry += count;
+            if (carry != 0)
+                --carry;
+        }
+        return carry == 0;
+    }
+
     void insert(Key key, TBTable<WDL>* wdl, TBTable<DTZ>* dtz) {
-        u32   homeBucket = u32(key) & (Size - 1);
+        static_assert(material_keys_fit(), "Syzygy material keys overflow the forward scan");
+
+        u32   homeBucket = home_bucket(key);
         Entry entry{key, wdl, dtz};
 
         // Ensure last element is empty to avoid overflow when looking up
@@ -526,7 +571,7 @@ class TBTables {
 
             // Robin Hood hashing: If we've probed for longer than this element,
             // insert here and search for a new spot for the other element instead.
-            u32 otherHomeBucket = u32(otherKey) & (Size - 1);
+            u32 otherHomeBucket = home_bucket(otherKey);
             if (otherHomeBucket > homeBucket)
             {
                 std::swap(entry, hashTable[bucket]);
@@ -541,7 +586,7 @@ class TBTables {
    public:
     template<TBType Type>
     TBTable<Type>* get(Key key) {
-        for (const Entry* entry = &hashTable[u32(key) & (Size - 1)];; ++entry)
+        for (const Entry* entry = &hashTable[home_bucket(key)];; ++entry)
         {
             if (entry->key == key || !entry->get<Type>())
                 return entry->get<Type>();
@@ -1847,12 +1892,12 @@ bool Tablebases::root_probe(Position&                    pos,
         // Determine the score to be displayed for this move. Assign at least
         // 1 cp to cursed wins and let it grow to 49 cp as the positions gets
         // closer to a real win.
-        m.tbScore = r >= bound ? VALUE_MATE - MAX_PLY - 1
+        m.tbScore = r >= bound ? VALUE_TB
                   : r > 0  ? Value((std::max(3, r - (MAX_DTZ / 2 - 200)) * int(PawnValue)) / 200)
                   : r == 0 ? VALUE_DRAW
                   : r > -bound
                     ? Value((std::min(-3, r + (MAX_DTZ / 2 - 200)) * int(PawnValue)) / 200)
-                    : -VALUE_MATE + MAX_PLY + 1;
+                    : -VALUE_TB;
     }
 
     return true;
@@ -1876,7 +1921,7 @@ bool Tablebases::root_probe_wdl(Position& pos, Search::RootMoves& rootMoves, boo
     {
         pos.do_move(m.pv[0]);
 
-        if (pos.is_draw(1))
+        if ((rule50 && pos.is_draw(1)) || pos.is_repetition(1))
             wdl = WDLDraw;
         else
             wdl = -probe_wdl(pos, &result);
@@ -1940,6 +1985,8 @@ Config Tablebases::rank_root_moves(const OptionsMap&            options,
 
     if (config.rootInTB)
     {
+        config.dtzRanked = dtz_available;
+
         // Sort moves according to TB rank
         std::stable_sort(
           rootMoves.begin(), rootMoves.end(),
